@@ -116,6 +116,42 @@ for sym in CONFIG_VERSION_FILENAMES CONFIG_VERSION_CODE_FILENAMES; do
 done
 info "已锁定 target/设备，并关闭版本号进文件名"
 
+# ---- 2-0b. ip-tiny / ip-full 互斥（0.9.0 新增校验撞 DIY 的 OpenClash）------
+# 现象（云编译日志）：
+#   Required plugin dependency missing after defconfig: CONFIG_PACKAGE_ip-tiny=y
+#   Error: Process completed with exit code 1.
+#
+# 链路：
+#   0.9.0 的 port/configs/tyfza1-compat.config 第 18 行强制
+#     CONFIG_PACKAGE_ip-tiny=y
+#   sync-overlay.sh 把它写进 .config；build.sh 在 make defconfig 之后
+#   逐行读同一份 compat、用 grep -qxF 校验「必须还在」。
+#   而 OpenClash 的 Makefile 硬依赖 +ip-full，本脚本第 4 步也 force_pkg ip-full。
+#   ip-full 与 ip-tiny 互斥（同 PROVIDES:=ip），defconfig 会静默删掉 ip-tiny
+#   → build.sh 校验失败 → exit 1。defconfig 本身是成功的，日志里那句
+#   "# configuration written to .config #" 就是证据。
+#
+# ⚠ 只改 .config 没用：sync-overlay.sh 在 build.sh 里会重新从 compat
+#    「先删后写」把 ip-tiny 写回来。必须改 compat 源，让写入与校验
+#    两边同时变成 ip-full。ip-full 是 ip-tiny 的超集，代理/TUN 策略路由
+#    本来就需要它。
+COMPAT="$REPO_ROOT/port/configs/tyfza1-compat.config"
+if [ -f "$COMPAT" ]; then
+    if grep -qx 'CONFIG_PACKAGE_ip-tiny=y' "$COMPAT"; then
+        sed -i 's/^CONFIG_PACKAGE_ip-tiny=y$/CONFIG_PACKAGE_ip-full=y/' "$COMPAT"
+        info "compat 强制项 ip-tiny -> ip-full（对齐 OpenClash 的 +ip-full，避开 defconfig 互斥删除）"
+    elif grep -qx 'CONFIG_PACKAGE_ip-full=y' "$COMPAT"; then
+        info "compat 已是 ip-full，无需改动"
+    else
+        warn "compat 里既无 ip-tiny 也无 ip-full，结构可能变了；若仍报 ip-tiny missing 请贴日志"
+    fi
+    # 顺带保证 .config 里不留 ip-tiny（sync-overlay 稍后只会写 ip-full）
+    sed -i -e '/^CONFIG_PACKAGE_ip-tiny=/d' \
+           -e '/^# CONFIG_PACKAGE_ip-tiny is not set$/d' "$TREE/.config"
+else
+    warn "找不到 $COMPAT，跳过 ip 强制项修正"
+fi
+
 # ---- 2-1. 补齐上游漏掉的内核符号（0.9.0 必须补 =m，不是 n）----------------
 # 209-native-leds.patch 引入 tristate LEDS_TRIGGER_TYFZA1_USB，
 # 但 config-6.18 里没写 → CI 非交互 syncconfig 会撞
