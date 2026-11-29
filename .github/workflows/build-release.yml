@@ -1,3 +1,18 @@
+# ==========================================================================
+# DIY 版 · 适配上游 0.9.0-beta (80c5abe)
+#
+# 与 0.8.2 旧 DIY 的区别（本文件是重新写的，不是旧文件贴回来）：
+#   1. 完整保留 0.9.0 上游全部步骤：OMCI rust 1.96.1、test_fe_flow_parser、
+#      test_nand_batch、test_luci_feedback / rpcd_async_scan /
+#      package_manager_output / package_timeout、build_wifi_forward_hash_test。
+#   2. 删掉旧版「对齐镜像命名」硬链接：0.9.0 的 scripts/package_release.sh
+#      改成 val.IMG_PREFIX 动态取名，不再写死 openwrt--...。
+#   3. 删掉旧版内联 200+ 行 route_cache C 单元测试，换成构建期
+#      「源码存在 + 交叉 gcc 语法编译」精简校验。
+#   4. 新增 diy_mem_save 开关（内存预算，见 diy-part.sh 第 0 节）。
+#   5. DIY_ENABLE=1 时强制 config_file 留空，否则 sync-overlay.sh 会用
+#      TYFZA1_CONFIG 覆盖 .config，DIY 全废。
+# ==========================================================================
 name: Build TYFZA1 firmware
 
 on:
@@ -17,6 +32,31 @@ on:
         type: boolean
         required: false
         default: false
+      # ↓↓↓ DIY 开关（push tag 触发时走下面的默认值）↓↓↓
+      diy_enable:
+        description: 'Run diy-part.sh (1=yes, 0=upstream-only build)'
+        required: false
+        default: '1'
+      diy_smartdns:
+        description: 'Use papatuoni/smartdns fork (1=yes, 0=official feeds)'
+        required: false
+        default: '1'
+      diy_ddns:
+        description: 'Add ddns-scripts + luci-app-ddns (1=yes, 0=no)'
+        required: false
+        default: '1'
+      diy_smartdns_ui:
+        description: 'smartdns Web dashboard: 0=skip, m=apk only, 1=into firmware'
+        required: false
+        default: '0'
+      diy_wireless:
+        description: 'Keep Wi-Fi stack (1=yes, 0=strip, CANNOT be reinstalled later)'
+        required: false
+        default: '1'
+      diy_mem_save:
+        description: 'Drop on-demand debug tools to save RAM/rootfs (1=yes)'
+        required: false
+        default: '0'
 
 permissions:
   contents: write
@@ -33,6 +73,13 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
       REPLACE_RELEASE: ${{ inputs.replace_release && 'true' || 'false' }}
+      DIY_ENABLE: ${{ inputs.diy_enable || '1' }}
+      DIY_SMARTDNS: ${{ inputs.diy_smartdns || '1' }}
+      DIY_DDNS: ${{ inputs.diy_ddns || '1' }}
+      DIY_SMARTDNS_UI: ${{ inputs.diy_smartdns_ui || '0' }}
+      DIY_WIRELESS: ${{ inputs.diy_wireless || '1' }}
+      DIY_MEM_SAVE: ${{ inputs.diy_mem_save || '0' }}
+      DIY_CONFIG_FILE: ${{ inputs.config_file }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -42,7 +89,7 @@ jobs:
         run: |
           case "$RELEASE_TAG" in
             v*) ;;
-            *) echo "::error::Release tag must start with v (for example, v0.8.0-beta)."; exit 1 ;;
+            *) echo "::error::Release tag must start with v (for example, v0.9.0-diy1)."; exit 1 ;;
           esac
           git check-ref-format "refs/tags/$RELEASE_TAG"
           if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
@@ -60,7 +107,37 @@ jobs:
       - name: Prepare release notes
         run: |
           python3 scripts/test_release_notes.py
-          python3 scripts/release_notes.py "$RELEASE_TAG" > "$RUNNER_TEMP/release-notes.md"
+          # 自建 tag（v0.9.0-diy1 之类）上游 RELEASE_NOTES.md 没有对应小节，
+          # release_notes.py 会 exit 2。兜底自动生成，换 tag 不用改文档。
+          if ! python3 scripts/release_notes.py "$RELEASE_TAG" \
+                > "$RUNNER_TEMP/release-notes.md" 2>/tmp/rn.err; then
+            echo "::warning::RELEASE_NOTES.md 里没有 $RELEASE_TAG 的小节，改用自动生成的说明"
+            cat /tmp/rn.err
+            {
+              echo "## $RELEASE_TAG"
+              echo
+              echo "DIY build，基于 PonWRT-TYFZA1 0.9.0-beta 上游源码重新编译。"
+              echo
+              echo "### 本版包含"
+              echo
+              echo "- 默认 LAN IP：192.168.2.1"
+              [ "$DIY_SMARTDNS" = 1 ] && echo "- smartdns：papatuoni/smartdns @ custom-48.4-dulwandiy"
+              echo "- OpenClash：vernesong/OpenClash"
+              echo "- TurboACC：BBR + flow offload + fullcone（不带 SFE，0.9.0 已为 firewall4/netifd 补丁加跳过保护）"
+              [ "$DIY_DDNS" = 1 ] && echo "- 动态 DNS：ddns-scripts + luci-app-ddns（Cloudflare 扩展）"
+              [ "$DIY_SMARTDNS_UI" = 1 ] && echo "- smartdns Web 仪表盘 smartdns-ui（:6080）"
+              [ "$DIY_MEM_SAVE" = 1 ] && echo "- 内存精简：去掉 iperf3 / tcpdump / ethtool / ttyd 等按需工具"
+              if [ "$DIY_WIRELESS" != 1 ]; then
+                echo "- 已关闭无线（kmod-rtl-ax-ap / wpad / wifi-scripts 均未编入，且无法事后装回）"
+              else
+                echo "- 已开启无线（默认保留 kmod-rtl-ax-ap / wpad-mbedtls / wifi-scripts）"
+              fi
+              echo
+              echo "上游变更见 RELEASE_NOTES.md；刷机方法与已知问题见仓库 README。"
+            } > "$RUNNER_TEMP/release-notes.md"
+          fi
+          echo "===== 本次 Release 说明 ====="
+          cat "$RUNNER_TEMP/release-notes.md"
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -93,6 +170,34 @@ jobs:
         with:
           path: sources/openwrt/dl
           key: openwrt-downloads-${{ runner.os }}-${{ hashFiles('port/sources.lock.json', 'configs/feeds.conf') }}
+
+      # ============ DIY：先装 feeds，再跑 diy-part.sh ============
+      # 0.9.0 的 build.sh 内部才调 prepare_luci_feeds.sh（feeds update packages luci），
+      # 而 diy-part.sh 要改 feeds/packages/net/smartdns/Makefile、要 feeds install
+      # ddns-scripts，所以这一步必须放在 Build 之前。只挂项目锁定的 packages+luci，
+      # 不 install -a（routing/telephony 的循环 Kconfig 依赖会顶死 defconfig）。
+      - name: Update Feeds (DIY)
+        if: ${{ env.DIY_ENABLE == '1' }}
+        run: |
+          cd sources/openwrt
+          cp ../../configs/feeds.conf feeds.conf
+          ./scripts/feeds update -a
+
+      - name: Run Custom DIY Script
+        if: ${{ env.DIY_ENABLE == '1' }}
+        run: |
+          if [ -n "$DIY_CONFIG_FILE" ]; then
+            echo "::error::DIY 模式下 config_file 必须留空。填了会被 sync-overlay.sh 用 TYFZA1_CONFIG 覆盖 .config，DIY 改动全部作废。"
+            exit 1
+          fi
+          if [ ! -f diy-part.sh ]; then
+            echo "::error::diy-part.sh 不存在，DIY 层没有装进仓库。"
+            exit 1
+          fi
+          chmod +x diy-part.sh
+          cd sources/openwrt
+          ../../diy-part.sh
+
       - name: Obtain common runtime inputs and signing key
         env:
           FIT_SIGNING_KEY: ${{ secrets.TYFZA1_FIT_SIGNING_KEY }}
@@ -119,6 +224,8 @@ jobs:
           TYFZA1_SIGNING_KEYS: ${{ github.workspace }}/artifacts/signing
           TYFZA1_CONFIG: ${{ inputs.config_file }}
         run: |
+          # 没有 pipefail 时 make world 失败会被 tee 的 0 吞掉，一路走到打包才爆。
+          set -o pipefail
           export PATH="/usr/lib/llvm-18/bin:$PATH"
           sh port/scripts/build.sh sources/openwrt "$(nproc)" 2>&1 | tee artifacts/build.log
       - name: Verify built board variants
@@ -134,11 +241,111 @@ jobs:
           python3 scripts/test_package_manager_output.py
           python3 scripts/test_package_timeout.py
           sh scripts/build_wifi_forward_hash_test.sh artifacts/wifi-forward-hash-test
+
+      # ============ DIY：编译后自检（make defconfig 会静默丢行）============
+      - name: Verify DIY packages actually built
+        if: ${{ env.DIY_ENABLE == '1' }}
+        run: |
+          CFG="$GITHUB_WORKSPACE/sources/openwrt/.config"
+          echo "===== 关键符号在 defconfig 之后是否还在 ====="
+          [ -f "$CFG" ] || { echo "::warning::$CFG 不存在，跳过校验"; exit 0; }
+          check() {
+            sym=$1; want=$2
+            if grep -q "^CONFIG_PACKAGE_${sym}=y" "$CFG"; then got=y
+            elif grep -q "^CONFIG_PACKAGE_${sym}=m" "$CFG"; then got=m
+            else got=n; fi
+            if [ "$got" = "$want" ]; then
+              echo "  OK   $sym = $got"
+            else
+              echo "  MISS $sym 期望=$want 实际=$got  <- make defconfig 把它丢了"
+            fi
+          }
+          check smartdns y
+          check luci-app-smartdns y
+          check smartdns-ui "$DIY_SMARTDNS_UI"
+          if [ "$DIY_WIRELESS" = 1 ]; then
+            check kmod-rtl-ax-ap y
+            check wpad-mbedtls y
+            check kmod-tyfza1-usb-led y
+          fi
+          echo "===== 产物 apk/ipk ====="
+          find "$GITHUB_WORKSPACE/sources/openwrt/bin" \
+               \( -name 'smartdns*.apk' -o -name 'smartdns*.ipk' \
+                  -o -name 'luci-app-openclash*.apk' -o -name 'luci-app-openclash*.ipk' \) \
+               2>/dev/null | sed 's|.*/|  |'
+          echo "===== rootfs 大小（上限 33648640 字节）====="
+          find "$GITHUB_WORKSPACE/sources/openwrt/bin/targets" \
+               -name 'rootfs.squashfs' -exec stat -c '  %n %s bytes' {} \; 2>/dev/null || true
+
+      # ============ DIY：smartdns fork 的 route_cache 构建期校验 ============
+      # 0.8.2 旧 DIY 内联了 200+ 行 C 单元测试；0.9.0 重写为轻量校验：
+      # 源码存在 → 真实交叉工具链 -fsyntax-only → 写进 Step Summary。
+      # 完整单元/ASan 测试请在 papatuoni/smartdns 仓库里跑，不塞进编译 workflow。
+      - name: Verify smartdns route_cache (DIY)
+        if: ${{ env.DIY_ENABLE == '1' && env.DIY_SMARTDNS == '1' }}
+        shell: bash
+        run: |
+          set -u
+          OW="$GITHUB_WORKSPACE/sources/openwrt"
+          S="$GITHUB_STEP_SUMMARY"
+          echo "### smartdns route_cache 构建期校验" >> "$S"; echo "" >> "$S"
+          SRC=$(find "$OW/build_dir" -path '*smartdns*/src/dns_server/route_cache.c' -type f 2>/dev/null | head -1)
+          if [ -z "$SRC" ]; then
+            echo "::warning::没找到 route_cache.c（DIY_SMARTDNS=1 但源码没参与编译？）"
+            echo "route_cache.c 未找到，跳过" >> "$S"; exit 0
+          fi
+          echo "源码: \`$SRC\`" >> "$S"
+          XCC=$(find "$OW/staging_dir" -type f -name 'aarch64-openwrt-linux-musl-gcc' 2>/dev/null | head -1)
+          if [ -n "$XCC" ]; then
+            CF="-Os -pipe -mcpu=cortex-a55 -fno-caller-saves -fno-plt -fhonour-copts -Wformat -Werror=format-security -fstack-protector -D_FORTIFY_SOURCE=1"
+            if "$XCC" $CF -I"$(dirname "$SRC")" -fsyntax-only "$SRC" 2>/tmp/rc_cc.log; then
+              echo "- [PASS] 真实交叉工具链严格语法编译" >> "$S"
+            else
+              echo "- [FAIL] 交叉编译失败" >> "$S"; echo '```' >> "$S"
+              cat /tmp/rc_cc.log >> "$S"; echo '```' >> "$S"; exit 1
+            fi
+          else
+            echo "- [SKIP] 未找到交叉 gcc（toolchain 未编出）" >> "$S"
+          fi
+
+      # ============ DIY：失败时抓真实报错 ============
+      - name: Locate build failure (V=s)
+        if: failure()
+        run: |
+          LOG="$GITHUB_WORKSPACE/artifacts/build.log"
+          echo "===== runner 磁盘剩余 ====="
+          df -h "$GITHUB_WORKSPACE" 2>/dev/null || df -h
+          echo "===== build_dir / staging_dir / dl 占用 ====="
+          du -sh sources/openwrt/build_dir sources/openwrt/staging_dir \
+                sources/openwrt/dl 2>/dev/null || true
+          [ -f "$LOG" ] || { echo "没有 build.log"; exit 0; }
+          TARGET=$(sed -n 's/^[[:space:]]*ERROR: \([^ ]*\) failed to build\.$/\1/p' \
+                   "$LOG" | tail -1)
+          if [ -z "$TARGET" ]; then
+            echo "build.log 里没捕获到失败目标，尾部："
+            tail -60 "$LOG"
+            exit 0
+          fi
+          echo "重编失败目标: $TARGET （V=s -j1）"
+          cd "$GITHUB_WORKSPACE/sources/openwrt"
+          make "$TARGET/compile" V=s -j1 2>&1 | tail -250
+
       - name: Package firmware and installer
         run: |
           sh scripts/package_release.sh sources/openwrt artifacts/release
           git archive --format=tar.gz --prefix=PonWRT-TYFZA1/ HEAD \
             > artifacts/release/PonWRT-TYFZA1-source.tar.gz
+          # smartdns-ui =m 时 apk 在 bin/packages/，不打进镜像，单独留存。
+          mkdir -p artifacts/release/packages
+          find sources/openwrt/bin/packages \
+               \( -name 'smartdns-ui*.apk' -o -name 'smartdns-ui*.ipk' \) \
+               -exec cp -v {} artifacts/release/packages/ \; 2>/dev/null || true
+          if [ -z "$(ls -A artifacts/release/packages 2>/dev/null)" ]; then
+            echo "没有 smartdns-ui 包产物（diy_smartdns_ui 不是 m/1，或没编出来）"
+          else
+            echo "===== smartdns-ui 包产物（可下载后 apk add 安装）====="
+            ls -la artifacts/release/packages/
+          fi
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
@@ -159,6 +366,15 @@ jobs:
             artifacts/release/tyfza1-telnet-install.tar.gz artifacts/release/SHA256SUMS \
             artifacts/release/COPYING artifacts/release/PonWRT-TYFZA1-source.tar.gz \
             --repo "$GITHUB_REPOSITORY" --clobber
+          for pkg in artifacts/release/packages/smartdns-ui*.apk \
+                     artifacts/release/packages/smartdns-ui*.ipk; do
+            [ -e "$pkg" ] || continue
+            gh release upload "$RELEASE_TAG" "$pkg" --repo "$GITHUB_REPOSITORY" --clobber
+          done
           gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest \
             --title "$RELEASE_TAG" \
             --notes-file "$RUNNER_TEMP/release-notes.md"
+          echo "===== 发布完成，核对用 ====="
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json tagName,isDraft,isPrerelease,url \
+            --jq '"tag=\(.tagName) draft=\(.isDraft) prerelease=\(.isPrerelease)\nURL: \(.url)"'
